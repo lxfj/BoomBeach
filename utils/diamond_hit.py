@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
+
+from utils.image_io import write_image
 
 
 Point = tuple[int, int]
@@ -426,7 +428,8 @@ def save_debug_images(
     index: int,
 ) -> None:
     """保存命中判断过程中的调试图片。"""
-    os.makedirs(config.debug_dir, exist_ok=True)
+    directory = Path(config.debug_dir)
+    directory.mkdir(parents=True, exist_ok=True)
 
     vis = after_crop.copy()
 
@@ -454,12 +457,11 @@ def save_debug_images(
     diff_norm = cv2.normalize(diff_gray, None, 0, 255, cv2.NORM_MINMAX)
     diff_color = cv2.applyColorMap(diff_norm.astype(np.uint8), cv2.COLORMAP_JET)
 
-    cv2.imwrite(os.path.join(config.debug_dir, f"{index:02d}_before_crop.png"), before_crop)
-    cv2.imwrite(os.path.join(config.debug_dir, f"{index:02d}_after_overlay.png"), vis)
-    cv2.imwrite(os.path.join(config.debug_dir, f"{index:02d}_diff.png"), diff_color)
-    cv2.imwrite(os.path.join(config.debug_dir, f"{index:02d}_gray_candidate.png"), gray_candidate)
-    cv2.imwrite(os.path.join(config.debug_dir, f"{index:02d}_center_mask.png"), center_mask)
-    cv2.imwrite(os.path.join(config.debug_dir, f"{index:02d}_ring_mask.png"), ring_mask)
+    for name, image in (
+        ("before_crop", before_crop), ("after_overlay", vis), ("diff", diff_color),
+        ("gray_candidate", gray_candidate), ("center_mask", center_mask), ("ring_mask", ring_mask),
+    ):
+        write_image(directory / f"{index:02d}_{name}.png", image)
 
 
 def classify_diamond_pair(

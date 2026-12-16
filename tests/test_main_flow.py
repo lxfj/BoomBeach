@@ -84,6 +84,16 @@ class MainFlowTest(unittest.TestCase):
         self.utils.AdbController = self.original_adb_controller
         FakeAdb.instances.clear()
 
+    def test_root_failure_stops_before_registering_or_running_cleanup(self):
+        with (
+            patch.object(self.adb, "ensure_root_shell", side_effect=RuntimeError("root unavailable")),
+            patch.object(self.main, "register_exit_cleanup") as register_cleanup,
+            self.assertRaisesRegex(RuntimeError, "root unavailable"),
+        ):
+            self.main.run(1)
+        register_cleanup.assert_not_called()
+        self.assertEqual(self.adb.calls, [])
+
     def test_manual_recovery_offer_cancel_keeps_network_rules_untouched(self):
         self.adb.weak_network_enabled = True
         self.adb.reject_network_enabled = True

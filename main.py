@@ -724,9 +724,10 @@ def main(level: int) -> Path | None:
 
 def run(level: int) -> Path | None:
     """命令行与 GUI 共用的入口，负责权限检查和退出清理。"""
+    # 权限检查失败时尚未修改网络，避免退出清理再次触发权限检查。
+    adb.ensure_root_shell()
     register_exit_cleanup()
     try:
-        adb.ensure_root_shell()
         cleanup_reject_network("主流程启动")
         return main(level)
     except BaseException:

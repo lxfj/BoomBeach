@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 
 from config import ADB_SERIAL, SCREENSHOT_DIR, TEMPLATE_DIR
 from utils.adb_control import AdbCommandError, AdbController
+from utils.image_io import write_image
 
 
 CLICK_DRAG_THRESHOLD_PX = 4
@@ -616,8 +617,14 @@ class DebugMainWindow(QMainWindow):
 
     @staticmethod
     def _write_png(path: Path, image) -> bool:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return image.size > 0 and cv2.imwrite(str(path), image)
+        if not image.size:
+            return False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_image(path, image)
+        except (OSError, RuntimeError, cv2.error):
+            return False
+        return True
 
     def _update_status_labels(self) -> None:
         if self._last_mouse_position is None:

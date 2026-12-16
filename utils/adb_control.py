@@ -6,6 +6,7 @@ from time import sleep
 import cv2
 
 from config import ADB_EXECUTABLE, ADB_SERIAL, DEFAULT_SCREENSHOT_NAME, SCREENSHOT_DIR
+from utils.image_io import read_image
 from utils.logger import get_logger
 from utils.uid_network import UidNetworkRules
 
@@ -47,7 +48,7 @@ class AdbController:
         command.extend(args)
 
         logger.debug("执行 adb 命令: %s", " ".join(command))
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
         if check and device and result.returncode != 0 and self._is_recoverable_adb_error(result):
             logger.warning(
                 "ADB 连接异常，正在重连并重试: command=%s stdout=%r stderr=%r",
@@ -56,7 +57,7 @@ class AdbController:
                 _limit_text(result.stderr),
             )
             self._recover_connection()
-            result = subprocess.run(command, capture_output=True, text=True)
+            result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
 
         if check and result.returncode != 0:
             logger.error(
@@ -103,11 +104,11 @@ class AdbController:
     def read_screenshot(self, output_path: str | Path | None = None):
         """截图并读取为 OpenCV 图像对象。"""
         path = self.take_screenshot(output_path)
-        screen = cv2.imread(str(path))
-        if screen is None:
+        try:
+            return read_image(path)
+        except (OSError, ValueError, cv2.error) as exc:
             logger.error("截图读取失败: %s", path)
-            raise RuntimeError(f"failed to read screenshot: {path}")
-        return screen
+            raise RuntimeError(f"截图读取失败：{path} ({exc})") from exc
 
     def is_landscape_by_screenshot(self) -> bool:
         """根据截图判断屏幕是否为横屏。"""
@@ -406,7 +407,7 @@ class AdbController:
         self._uid_network.bpf.deployed = False
         disconnect_command = [ADB_EXECUTABLE, "disconnect", self.serial]
         logger.info("断开 adb 设备连接: %s", self.serial)
-        subprocess.run(disconnect_command, capture_output=True, text=True)
+        subprocess.run(disconnect_command, capture_output=True, encoding="utf-8", errors="replace")
         sleep(0.5)
         self.connect()
         sleep(1.0)

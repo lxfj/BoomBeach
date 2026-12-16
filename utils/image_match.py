@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 
 from config import DEFAULT_MATCH_THRESHOLD, DEFAULT_TEMPLATE_SHAPE_POWER, DEFAULT_TEMPLATE_SHAPE_WEIGHT
+from utils.image_io import read_image
 
 
 @dataclass(frozen=True)
@@ -64,9 +65,7 @@ def find_template(
 
 def _read_template(path: Path):
     """读取模板图片；透明 PNG 会裁剪到 alpha 有效区域并返回 mask。"""
-    raw_template = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-    if raw_template is None:
-        raise FileNotFoundError(f"无法读取模板: {path}")
+    raw_template = read_image(path, cv2.IMREAD_UNCHANGED)
 
     if raw_template.ndim == 2:
         return cv2.cvtColor(raw_template, cv2.COLOR_GRAY2BGR), None

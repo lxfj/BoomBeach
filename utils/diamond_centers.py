@@ -1,9 +1,11 @@
 import math
 from dataclasses import dataclass
-from pathlib import Path
 
 import cv2
 import numpy as np
+
+# 保留原有导入路径，供点位编辑器和已有脚本使用。
+from utils.image_io import read_image, write_image
 
 
 @dataclass
@@ -82,25 +84,6 @@ def detect_diamond_centers(
         offset_x=offset_x,
         offset_y=offset_y,
     )
-
-
-def read_image(path: str | Path) -> np.ndarray:
-    """读取图片文件，兼容中文路径。"""
-    data = np.fromfile(str(path), dtype=np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    if img is None:
-        raise FileNotFoundError(f"无法读取图片：{path}")
-    return img
-
-
-def write_image(path: str | Path, img: np.ndarray) -> None:
-    """保存图片文件，兼容中文路径。"""
-    path = Path(path)
-    suffix = path.suffix or ".png"
-    ok, buf = cv2.imencode(suffix, img)
-    if not ok:
-        raise RuntimeError(f"无法保存图片：{path}")
-    buf.tofile(str(path))
 
 
 def parse_roi(text: str | None) -> tuple[int, int, int, int] | None:

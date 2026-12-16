@@ -5,7 +5,7 @@ from typing import Final
 BASE_DIR = Path(__file__).resolve().parent
 
 # ADB 连接的默认设备 IP 地址
-ADB_SERIAL = "127.0.0.1:5555"
+ADB_SERIAL = "127.0.0.1:5559"
 ADB_EXECUTABLE = "adb"
 
 # 默认控制的游戏包名

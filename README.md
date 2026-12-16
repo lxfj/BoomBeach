@@ -116,7 +116,7 @@ source .venv/bin/activate
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `ADB_SERIAL` | `127.0.0.1:5555` | ADB 设备序列号或模拟器连接地址 |
+| `ADB_SERIAL` | `127.0.0.1:5559` | ADB 设备序列号或模拟器连接地址 |
 | `ADB_EXECUTABLE` | `adb` | ADB 命令或可执行文件路径 |
 | `GAME_PACKAGE_NAME` | `com.supercell.boombeach` | 国际服游戏包名 |
 | `TEMPLATE_DIR` | `template/` | 模板图片目录 |
@@ -136,19 +136,19 @@ source .venv/bin/activate
 
 ```powershell
 adb devices
-adb connect 127.0.0.1:5555
+adb connect 127.0.0.1:5559
 ```
 
-如果你的设备不是 `127.0.0.1:5555`，请把 `config.py` 中的 `ADB_SERIAL` 改成 `adb devices` 显示的设备 ID。
+如果设备地址与 `127.0.0.1:5559` 不同，可在桌面控制台填写实际地址并保存，也可修改 `config.py` 中的 `ADB_SERIAL`。
 
 弱网和断网控制依赖 root shell，运行 main.py 前建议确认：
 
 ```powershell
 
-adb -s 127.0.0.1:5555 shell id -u
+adb -s 127.0.0.1:5559 shell id -u
 ```
 
-第二条命令输出 `0` 才表示当前 ADB shell 已具备 root 权限。
+输出 `0` 表示当前 ADB shell 已具备 root 权限。输出 `2000` 表示当前为普通 shell，仍可用「截图与模板工具」检查画面。以游戏横屏截图的实际尺寸为准，部分模拟器的 `wm size` 会显示竖屏尺寸。
 
 ### 声呐活动入口
 
@@ -163,7 +163,9 @@ adb -s 127.0.0.1:5555 shell id -u
 
 ### 桌面控制台
 
-运行 `python gui.py`，填写设备地址和游戏内当前海域编号，再点击“保存并开始探索”。脚本按填写的编号读取点位和潜艇配置，请与游戏画面核对。设备地址和日志级别保存在 `config.py`。
+Windows 安装依赖后可双击 `start_gui.cmd`。启动器优先使用项目目录的 `.venv`，否则使用系统的 `python`。也可在终端运行 `python gui.py`。
+
+首次运行可点「截图与模板工具」→「连接/刷新截图」，核对设备地址、游戏界面和画面尺寸。关闭调试窗口后，填写游戏内当前海域编号，再点击「保存并开始探索」。设备地址和日志级别保存在 `config.py`。
 
 控制台显示任务日志和探索进度，完成后可预览命中图。启动探索前请先关闭调试工具。探索期间关闭控制台会等待任务结束。需要人工确认是否恢复网络时，控制台会显示确认对话框。
 
