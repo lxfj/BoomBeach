@@ -65,8 +65,9 @@ class FakeAdb:
 
 
 class DummyMatch:
-    def __init__(self, center):
+    def __init__(self, center, template_path=None):
         self.center = center
+        self.template_path = template_path
 
 
 class MainFlowTest(unittest.TestCase):
@@ -137,7 +138,7 @@ class MainFlowTest(unittest.TestCase):
         waits = iter(
             [
                 None,
-                DummyMatch((10, 20)),
+                DummyMatch((10, 20), self.main.LOGIN_TEMPLATE),
                 DummyMatch((30, 40)),
                 DummyMatch((50, 60)),
             ]
@@ -278,6 +279,24 @@ class MainFlowTest(unittest.TestCase):
         self.assertNotIn(("disable_weak_network", package_name), self.adb.calls)
         self.assertFalse(self.main._weak_network_cleanup_done)
 
+    def test_wait_until_occur_checks_all_retry_templates(self):
+        templates = self.main.RETRY_TEMPLATES
+        with (
+            patch.object(self.adb, "read_screenshot", return_value=object()),
+            patch.object(
+                self.main,
+                "find_template",
+                side_effect=[None, DummyMatch((50, 60))],
+            ) as match,
+        ):
+            result = self.main.wait_until_occur(templates, timeout=5)
+
+        self.assertEqual(result.center, (50, 60))
+        self.assertEqual(
+            [call.args[1] for call in match.call_args_list],
+            list(templates),
+        )
+
     def test_probe_transaction_preserves_network_order(self):
         waits = iter(
             [
@@ -325,6 +344,10 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(click_sonar_entry.call_count, 2)
         self.assertEqual(hit_map[0][1], 1)
         self.assertIsNone(self.main._active_probe)
+        self.assertLess(
+            self.adb.calls.index(("disable_weak_network", package_name)),
+            self.adb.calls.index(("click", 50, 60)),
+        )
         self.assertEqual(
             network_calls,
             [

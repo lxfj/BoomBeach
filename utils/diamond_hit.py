@@ -28,7 +28,9 @@ class DiamondHitConfig:
     min_changed_ratio: float = 0.08
     gray_s_max: int = 78
     rgb_delta_max: int = 52
-    v_min: int = 28
+    # 空格点击后会变成深色海水，V 通道通常在 50~70；命中后的潜艇废墟约为 140~170。
+    # 下限过低会把整个深色空格都当成“灰色废墟”候选，造成大量假命中。
+    v_min: int = 85
     v_max: int = 230
     min_center_gray_ratio: float = 0.085
     min_gray_excess: float = 0.045
@@ -195,6 +197,10 @@ def classify_diamond_hit(
         state = "unknown"
         confidence = 1.0 - changed_ratio / max(config.min_changed_ratio, 1e-6)
         confidence = max(0.0, min(1.0, confidence))
+    elif edge_density < config.min_edge_density:
+        # 命中格会显示带明显轮廓的灰色潜艇废墟；没有边缘的空格/纯色区域不能判为命中。
+        state = "miss"
+        confidence = 1.0 - min(score, 1.0)
     elif score >= config.hit_score_threshold:
         state = "hit"
         confidence = score

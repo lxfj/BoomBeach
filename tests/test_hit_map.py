@@ -5,6 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from utils.image_io import read_image
 from utils.hit_map import save_hit_map_image
 
 
@@ -19,7 +20,7 @@ class HitMapTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "hit_map.png"
             save_hit_map_image(base, quad, [[1, 0], [0, 0]], output)
-            rendered = cv2.imread(str(output))
+            rendered = read_image(output)
 
         self.assertIsNotNone(rendered)
         self.assertGreater(int(np.count_nonzero(rendered[:, :, 2])), 0)

@@ -1,10 +1,36 @@
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 
 import numpy as np
 
 from utils.diamond_hit import WIN_TEMPLATE, classify_diamond_hit, is_diamond_hit
 from utils.image_io import read_image
+
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+class RealTileClassificationTests(unittest.TestCase):
+    def test_grey_submarine_wreckage_is_hit(self):
+        before = read_image(FIXTURES_DIR / "hit_cell_before.png")
+        after = read_image(FIXTURES_DIR / "hit_cell_after.png")
+
+        result = classify_diamond_hit(before, after, (75, 65))
+
+        self.assertEqual(result.state, "hit")
+        self.assertGreaterEqual(result.score, 0.85)
+        self.assertGreater(result.edge_density, 0.2)
+
+    def test_dark_empty_water_hole_is_miss(self):
+        before = read_image(FIXTURES_DIR / "miss_cell_before.png")
+        after = read_image(FIXTURES_DIR / "miss_cell_after.png")
+
+        result = classify_diamond_hit(before, after, (75, 65))
+
+        self.assertEqual(result.state, "miss")
+        self.assertFalse(is_diamond_hit(before, after, (75, 65)))
+        self.assertEqual(result.center_gray_ratio, 0.0)
 
 
 class VictoryFrameTests(unittest.TestCase):

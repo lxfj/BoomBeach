@@ -53,6 +53,8 @@ ACTIVITY_BUTTON_TEMPLATE = TEMPLATE_DIR / "activity_button.png"
 LOGIN_TEMPLATE = TEMPLATE_DIR / "login.png"
 QUIT_ACTIVITY_TEMPLATE = TEMPLATE_DIR / "quit_activity.png"
 RETRY_TEMPLATE = TEMPLATE_DIR / "retry.png"
+RETRY_LEGACY_TEMPLATE = TEMPLATE_DIR / "retry_legacy.png"
+RETRY_TEMPLATES = (RETRY_TEMPLATE, RETRY_LEGACY_TEMPLATE)
 
 RUN_DEBUG_DIR = SCREENSHOT_DIR / "run_debug"
 
@@ -207,7 +209,7 @@ def enter_activity(re_enter: bool = False, max_retries: int = 5) -> None:
     last_failure = "进入活动失败"
     for attempt in range(1, max_retries + 1):
         adb.delay(0.5)
-        res = wait_until_occur(ACTIVITY_BUTTON_TEMPLATE, timeout=20)
+        res = wait_until_occur(ACTIVITY_BUTTON_TEMPLATE, timeout=30)
         if res is None:
             last_failure = "未找到活动按钮"
             if re_enter:
@@ -264,11 +266,16 @@ def _restart_game_for_activity_retry() -> None:
     adb.disable_reject_network(GAME_PACKAGE_NAME)
     disable_weak_network()
     adb.delay(1.5).open_app(GAME_PACKAGE_NAME)
-    login_img = wait_until_occur(LOGIN_TEMPLATE, timeout=30)
-    if login_img is None:
-        logger.warning("重新启动游戏后未找到登录按钮，继续下一次进入尝试")
+    # 慢设备加载阶段可能超过 30 秒；部分账号会跳过登录按钮直接回主界面。
+    entry = wait_until_occur(
+        (LOGIN_TEMPLATE, ACTIVITY_BUTTON_TEMPLATE),
+        timeout=45,
+    )
+    if entry is None:
+        logger.warning("重新启动游戏后未找到登录或主界面按钮，继续下一次进入尝试")
         return
-    adb.click(*login_img.center)  # 点击登录按钮
+    if entry.template_path == Path(LOGIN_TEMPLATE):
+        adb.click(*entry.center)  # 点击登录按钮
 
 
 def get_level_grid_size(level: int) -> int:
@@ -573,7 +580,8 @@ def _discard_pending_request_and_prepare_next_probe(
 ) -> None:
     """通过 REJECT 丢弃暂存请求，恢复登录并准备下一轮。"""
     adb.enable_reject_network(GAME_PACKAGE_NAME)
-    retry = wait_until_occur(RETRY_TEMPLATE, timeout=20)
+    # 不同版本/主题下的“重试”按钮颜色不同：新版为浅色文字，旧版为青色文字。
+    retry = wait_until_occur(RETRY_TEMPLATES, timeout=20)
     if retry is None:
         raise ProbeProtocolError(
             "REJECT 后等待超时，脚本未识别到“重试”按钮。"
@@ -584,16 +592,18 @@ def _discard_pending_request_and_prepare_next_probe(
     # retry 出现表示客户端已确认网络失败并丢弃本轮暂存请求。
     transaction.advance(ProbePhase.REQUEST_DISCARDED)
     adb.disable_reject_network(GAME_PACKAGE_NAME)
-    adb.delay(0.8).click(*retry.center)
     transaction.advance(ProbePhase.LOGIN_RECOVERING)
 
-    restart_process()
+    restart_process(retry)
     transaction.advance(ProbePhase.COMPLETE)
 
 
-def restart_process() -> None:
+def restart_process(retry: MatchResult) -> None:
     """在请求确认丢弃后恢复网络登录，并进入下一轮探测页面。"""
+    # 先解除 DROP，再点击“重试”；否则重试请求本身会再次被 DROP 丢包，
+    # 客户端可能卡在加载界面直到超时。
     disable_weak_network()
+    adb.delay(0.8).click(*retry.center)
     enter_activity()
 
 
@@ -666,19 +676,33 @@ def offer_manual_network_recovery(confirm_func=None) -> bool:
 
 
 def wait_until_occur(
-    template_path: str | Path,
+    template_path: str | Path | tuple[str | Path, ...],
     timeout: float = 30.0,
 ) -> MatchResult | None:
     """等待直到指定模板出现，返回匹配结果或 None（超时）。"""
-    logger.info("正在等待模板 '%s' 出现，超时时间 %s 秒...", template_path, timeout)
+    template_paths = (
+        tuple(Path(path) for path in template_path)
+        if isinstance(template_path, (tuple, list))
+        else (Path(template_path),)
+    )
+    logger.info(
+        "正在等待模板 '%s' 出现，超时时间 %s 秒...",
+        " / ".join(str(path) for path in template_paths),
+        timeout,
+    )
     start_time = monotonic()
     while monotonic() - start_time < timeout:
         screenshot = adb.read_screenshot()
-        match_result = find_template(screenshot, template_path)
-        if match_result is not None:
-            return match_result
+        for path in template_paths:
+            match_result = find_template(screenshot, path)
+            if match_result is not None:
+                return match_result
         sleep(0.5)  # 每隔 0.5 秒检查一次
-    logger.warning("等待模板 '%s' 超时 (%s 秒)", template_path, timeout)
+    logger.warning(
+        "等待模板 '%s' 超时 (%s 秒)",
+        " / ".join(str(path) for path in template_paths),
+        timeout,
+    )
     return None
 
 
