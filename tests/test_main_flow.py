@@ -341,7 +341,7 @@ class MainFlowTest(unittest.TestCase):
                 DummyMatch((1, 1)),  # 点击前已在详情页
                 DummyMatch((10, 20)),  # 第二次进入：活动按钮
                 DummyMatch((30, 40)),  # 第二次进入：详情页
-                None,  # REJECT 后没有重试按钮
+                None,  # 等待超时，不能据此断定按钮未显示
             ]
         )
         hit_map = [[0, 0], [0, 0]]
@@ -358,7 +358,7 @@ class MainFlowTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(
                 self.main.ProbeProtocolError,
-                "未出现重试按钮",
+                "脚本未识别到“重试”按钮.*无法确认上次操作是否已提交.*可能补发上次操作并消耗道具",
             ):
                 self.main._probe_cell(
                     level=1,

@@ -576,7 +576,9 @@ def _discard_pending_request_and_prepare_next_probe(
     retry = wait_until_occur(RETRY_TEMPLATE, timeout=20)
     if retry is None:
         raise ProbeProtocolError(
-            "REJECT 后未出现重试按钮；无法确认暂存请求已丢弃，保留网络阻断"
+            "REJECT 后等待超时，脚本未识别到“重试”按钮。"
+            "无法确认上次操作是否已提交。探测已停止，当前仍保留网络阻断。"
+            "恢复联网后，游戏可能补发上次操作并消耗道具。"
         )
 
     # retry 出现表示客户端已确认网络失败并丢弃本轮暂存请求。
