@@ -6,10 +6,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from config import TEMPLATE_DIR
 from utils.image_io import write_image
+from utils.image_match import find_template
 
 
 Point = tuple[int, int]
+WIN_TEMPLATE = TEMPLATE_DIR / "win.png"
 
 
 @dataclass
@@ -78,6 +81,16 @@ def is_diamond_hit(
         config=config,
     )
     return result.state == "hit"
+
+
+def _victory_score(frame: np.ndarray) -> float | None:
+    """只在画面中央匹配胜利徽章，避开左右两侧的常驻图标。"""
+    if not WIN_TEMPLATE.is_file():
+        return None
+    h, w = frame.shape[:2]
+    region = frame[h // 5 : h * 2 // 3, w // 4 : w * 3 // 4]
+    match = find_template(region, WIN_TEMPLATE, threshold=0.90)
+    return match.score if match is not None else None
 
 
 def classify_diamond_hit(
@@ -168,7 +181,17 @@ def classify_diamond_hit(
     score += score_piece(edge_density, config.min_edge_density, 0.10)
     score = max(0.0, min(1.0, score))
 
-    if changed_ratio < config.min_changed_ratio:
+    # 结算动画会遮住最后一个格子，不能再按该位置的颜色判定。
+    victory = _victory_score(after_screenshot)
+    if victory is not None:
+        if _victory_score(before_screenshot) is None:
+            state = "hit"
+            score = confidence = victory
+        else:
+            # 已在结算界面，不应把后续动画重复算成一次命中。
+            state = "unknown"
+            score = confidence = 0.0
+    elif changed_ratio < config.min_changed_ratio:
         state = "unknown"
         confidence = 1.0 - changed_ratio / max(config.min_changed_ratio, 1e-6)
         confidence = max(0.0, min(1.0, confidence))
