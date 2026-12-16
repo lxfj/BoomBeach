@@ -184,7 +184,8 @@ def estimate_grid_angles(img: np.ndarray, white_mask: np.ndarray) -> tuple[float
     neg_angles: list[float] = []
 
     if lines is not None:
-        for line in lines[:, 0, :]:
+        # HoughLinesP 在不同 OpenCV 版本中返回 (N, 1, 4) 或 (N, 4)。
+        for line in lines.reshape(-1, 4):
             x1, y1, x2, y2 = map(float, line)
 
             dx = x2 - x1
@@ -219,10 +220,14 @@ def build_orientation_edge_mask(
     pos_angle: float,
     neg_angle: float,
     tolerance: float = 24.0,
+    *,
+    edge_source: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """只保留菱形网格两组斜边方向的边缘。"""
-    white = make_white_mask(img, mode="strict")
-    edges = cv2.Canny(white, 50, 150)
+    if edge_source is None:
+        edge_source = make_white_mask(img, mode="strict")
+    # 避免灰度图中海浪的弱边缘与网格相连，拉偏外框角点。
+    edges = cv2.Canny(edge_source, 75, 150)
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     sx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
@@ -341,6 +346,11 @@ def quad_geometry_score(quad: np.ndarray, img_shape: tuple[int, int]) -> tuple[f
 
     side_level_error = abs(float(right[1] - left[1])) / max(vertical_diag, 1.0)
 
+    # 允许透视引起的轻微偏移，排除斜置的界面元素和不完整的网格。
+    vertical_error = abs(float(top[0] - bottom[0])) / horizontal_diag
+    if max(vertical_error, side_level_error) > 0.15 or side_middle_error > 0.25:
+        return None
+
     center_x = float(np.mean(quad[:, 0]))
 
     # 右侧 UI 更容易误判，给过右的候选一点惩罚。
@@ -407,15 +417,28 @@ def detect_grid_quad(img: np.ndarray) -> GridDetection:
 
     pos_angle, neg_angle = estimate_grid_angles(img, white)
 
-    raw_oriented, connected_oriented = build_orientation_edge_mask(
-        img,
-        pos_angle,
-        neg_angle,
+    # 已翻开的暗色格子可能使白色边框断开。仅在首轮失败后尝试灰度边缘。
+    for use_gray in (False, True):
+        source = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if use_gray else white
+        raw, connected = build_orientation_edge_mask(img, pos_angle, neg_angle, edge_source=source)
+        result = _find_grid_component(raw, connected, pos_angle, neg_angle)
+        if result is not None:
+            return result
+
+    raise RuntimeError(
+        "没有找到稳定的大菱形网格。建议手动加 --roi，只框住格子区域附近。"
     )
 
+
+def _find_grid_component(
+    raw_oriented: np.ndarray,
+    connected_oriented: np.ndarray,
+    pos_angle: float,
+    neg_angle: float,
+) -> GridDetection | None:
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(connected_oriented)
 
-    h, w = img.shape[:2]
+    h, w = connected_oriented.shape[:2]
 
     candidates = []
 
@@ -435,7 +458,7 @@ def detect_grid_quad(img: np.ndarray) -> GridDetection:
         if quad is None:
             continue
 
-        score = quad_geometry_score(quad, img.shape)
+        score = quad_geometry_score(quad, connected_oriented.shape)
 
         if score is None:
             continue
@@ -456,9 +479,7 @@ def detect_grid_quad(img: np.ndarray) -> GridDetection:
         )
 
     if not candidates:
-        raise RuntimeError(
-            "没有找到稳定的大菱形网格。建议手动加 --roi，只框住格子区域附近。"
-        )
+        return None
 
     candidates.sort(key=lambda item: item[0])
 
