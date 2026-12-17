@@ -44,7 +44,6 @@
 | `login.png`、`quit_activity.png` | 登录按钮和活动退出按钮 |
 | `retry.png`、`retry_legacy.png` | 不同样式的重试按钮 |
 | `win.png` | 胜利徽章，帮助判断是否可以继续 |
-| `ship.png`、`qnet_button_off.png` | 保留的旧模板，当前主流程不依赖它们 |
 
 声呐卡片在列表中的位置会变化。`SONAR_ENTRY_USE_IMAGE = True` 时，程序按 `SONAR_ENTRY_THRESHOLD` 匹配图案，按 `SONAR_ENTRY_CLICK_OFFSET = (110, 95)` 从图案中心向右和向下定位箭头。若只露出部分按钮，会微调列表并重新识别。
 
@@ -99,7 +98,7 @@
 .\.venv\Scripts\python.exe _debug/weak_network_gui.py
 ```
 
-**注意**，`_debug/probe_check_empty.py`、`_debug/run_level5_resume.py`、`_debug/run_level6_resume.py`、`_debug/run_level9_resume.py` 和 `_debug/run_loop_until4.py` 用于特定场次的实机验证。它们含固定格子、历史记录或关卡上限，不能作为通用续跑入口。`run_loop_until4.py` 在导入时也会启动任务。日常使用请从[主教程](../README.md)选择入口。
+日常使用请从[主教程](../README.md)选择入口。
 
 ## 离线回归测试
 
