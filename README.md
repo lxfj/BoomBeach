@@ -1,404 +1,148 @@
-# BoomBeachSonarAuto
+# BoomBeachSonarAuto · 海岛奇兵声呐助手
 
-**当前仅支持国际服（`com.supercell.boombeach`），已不支持国服。**
+用 ADB 读取安卓模拟器画面，用 OpenCV 识别海域和棋盘。支持《海岛奇兵》**国际服中文界面**（`com.supercell.boombeach`）的 1 至 50 号海域，暂不支持国服。
 
-基于 **ADB + OpenCV** 的海岛奇兵声呐活动界面自动化与菱形网格识别工具。项目会通过 ADB 获取模拟器截图，使用模板匹配进入活动页面，读取人工校准点位或自动识别菱形网格中心点，优先使用搜索算法探索潜艇位置，缺少潜艇配置时回退逐格扫描，最后生成命中可视化图片。
+[下载当前版本 ZIP](https://github.com/lxfj/BoomBeach/archive/refs/heads/main.zip) · [独立点击教程](AUTO_CLICK.md) · [配置、校准和调试](docs/REFERENCE.md) · [非商业许可](LICENSE)
 
-> 说明：本项目仅用于图像识别、自动化流程和个人学习研究。使用前请确认不会违反目标应用的用户协议或平台规则。请自觉在24小时后删除。
-建议有python或自动化工具开发基础的人员使用，使用本软件的风险完全由用户自行承担，作者不对任何直接或间接损失承担责任。
+| 你想做什么 | 从哪里开始 | 会操作游戏吗 |
+| --- | --- | --- |
+| 检查安装、看预览效果 | [离线试跑](#离线试跑) | 不连接设备 |
+| 读取当前海域编号 | `detect_level.py` 或控制台的「自动识别」 | 只截图 |
+| 先跑一关 | `main.py --no-next` | 会探索和点击，胜利后停止 |
+| 连续处理多个海域 | 双击 `start_gui.cmd` | 点「保存并开始探索」后连续运行 |
+| 已经有本局的命中图 | 双击 `start_auto.cmd` | 先预览，确认后点击 |
 
-## 功能特性
-
-- 通过 ADB 连接安卓模拟器或设备。
-- 使用模板图片识别活动入口、登录按钮、退出按钮、母舰图标等 UI 元素。
-- 自动识别画面顶部的「X号海域」标题，无需手动修改 `main.py` 的关卡编号。
-- 支持按关卡配置不同菱形网格边长。
-- 支持 1 至 50 号海域的自动化搜索算法探索，后续海域可手动配置扩展。
-- 舍弃原有全海域迭代，使用潜艇搜索策略减少实际探测次数。
-- 优先使用人工校准后的固定点位，点位缺失或数量不匹配时回退到自动识别。
-- 通过 root ADB shell 使用 iptables 按游戏 UID 控制 DROP 弱网和 REJECT 断网；`owner` 明确不可用时自动回退 UID eBPF 匹配。
-- 主流程通过日志输出状态、命中矩阵和结果图片路径。
-- 探索完成并保存 `outputs/hit_map_level_<N>.png` 后，自动恢复普通网络并按红格逐格点击；胜利后自动点击继续进入下一号海域，循环执行直到最高海域或出错停止。
-- 弱网探索使用固定在终端底部的 `tqdm` 进度条，普通日志在上方滚动；底栏显示已找到潜艇格、已确认潜艇、探测次数、最坏剩余次数和脚本累计运行时间。
-- 提供 PyQt6 调试工具，用于实时坐标查看、鼠标手势标点、ROI 选区、完整截图保存、模板保存、人工校准点位、弱网和断网开关诊断。
-
-## Update
-
-2026.7 (new)
-- 主流程自动识别当前海域，弱网探索、保存命中图、自动点击，并在胜利后自动进入下一关循环。
-- 新增 `detect_level.py`、`auto_click.py`、`utils/sonar_board.py` 与独立自动点击窗口 `auto_gui.py`。
----
-- 拓展支持海域到 1 至 50 号海域
----
-- 进入活动流程改为最多 5 次有限重试，失败时重启游戏、等待登录后再重新进入。
-- 主流程输出统一走日志，命中矩阵和结果图片路径会记录到 `_debug/logs/bbma.log`。
-- 补充主流程入口恢复逻辑的单元测试。
----
-- 简化海域配置生成逻辑
----
-- 更新了 _debug/debug_gui.py 添加了完整截图、跳转标记、鼠标左右键选中的快捷操作
-- 调整断网延迟，降低重试时仍断网的几率
----
-- 舍弃原有全海域逐格迭代，改用潜艇搜索策略，大幅加快探索速度。
-- 当前已完全支持 1 至 ~~11~~ 50 号海域的自动化搜索算法探索。（其实就是复用14号海域，后续海域重复无变化）
-- 添加对自动化搜索算法的单元测试。
----
-- 完全修复弱网不稳定问题使用 REJECT 断网消除本地缓存。
-- 优化程序流程，大幅加快运行速度。
-- 网络控制已区分为两类规则：DROP 弱网和 REJECT 断网。
-
-## 项目结构
-
-```text
-.
-├── main.py                    # 主入口：自动识别海域、探索、自动点击并循环下一关
-├── gui.py                     # 桌面控制台
-├── gui_worker.py              # 桌面控制台的独立任务进程
-├── config.py                  # 路径、ADB 设备、包名、日志、网格和模板匹配配置
-├── take_screenshot.py         # 保存海域截图到 save_points/imgs/，用于新增海域点位校准
-├── requirements.txt           # Python 依赖
-├── template/                  # 模板匹配所需图片
-├── save_points/
-│   ├── points.py              # 点位 JSON 读写、生成和读取工具
-│   └── points.json            # 人工/自动生成的固定点位数据
-├── utils/
-│   ├── adb_control.py         # ADB 封装、手势、应用启动和弱网/断网控制
-│   ├── image_match.py         # 模板匹配
-│   ├── diamond_centers.py     # 菱形网格检测与中心点计算
-│   ├── diamond_hit.py         # 点击前后截图对比与命中判断
-│   ├── hit_map.py             # 命中矩阵投影与可视化图片输出
-│   ├── probe_protocol.py      # 单次弱网探测状态机与安全转换
-│   ├── submarine_strategy.py  # 潜艇搜索策略、确认和安全区推断
-│   └── logger.py              # 日志配置
-├── tests/                     # 策略和主流程单元测试
-├── _debug/
-│   ├── debug_gui.py           # 实时坐标/手势标点/ROI 选区/模板保存 GUI
-│   ├── point_editor.py        # 人工点位校准 GUI
-│   ├── weak_network_gui.py    # 弱网与断网开关、诊断 GUI
-│   ├── screenshots/           # 调试截图输出
-│   └── logs/                  # 日志文件
-└── outputs/                   # 命中可视化结果输出
-```
-
-## 环境要求
-
-- Python 3.10 或更高版本。
-- 已安装并可在命令行使用的 `adb`工具。
-- 一台已开启 ADB 调试的安卓设备或模拟器。
-- 设备需要支持 `adb root`，否则脚本无法使用 iptables 自动控制弱网或断网。
-- 已安装海岛奇兵国际服客户端。
-- 建议使用雷电模拟器，并将分辨率设置为 `1280x720`。
-- 当前模板图片与设备分辨率、游戏界面语言、UI 状态尽量一致。
+> **第一次建议先离线试跑。** 完整流程会临时改变游戏的网络状态，并实际消耗道具。`--no-next` 只限制关数。完整流程已经包含点击步骤，请勿同时运行独立点击任务。
 
 ## 安装
 
-### 雷电 14 兼容说明
-
-雷电 14 等缺少 `owner` 支持的环境会自动使用 eBPF 兼容模式，仍然只控制游戏网络，无需手动切换。
-
-此模式目前支持 x86_64 模拟器，需要开启 root；环境不兼容时程序会报错并停止。
-
-### Python 环境
-
-进入项目目录后运行：
+1. 在 Windows 上安装 [Python 3.10 或更高版本](https://www.python.org/downloads/windows/)。本教程使用 Python 3.13。安装后重新打开 PowerShell，输入 `python --version` 确认版本。
+2. 下载并解压上面的 ZIP。打开能看到 `requirements.txt` 和 `main.py` 的文件夹，在资源管理器地址栏输入 `powershell` 并回车。
+3. 依次运行下面的命令。它们会在项目内创建独立环境，两个启动器都能找到它，无需手动激活。
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\activate
-
-pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-如果在 macOS/Linux 上运行，虚拟环境激活命令通常为：
-
-```bash
-source .venv/bin/activate
-```
-
-## 配置
-
-打开 `config.py`，按你的设备环境调整配置。
-
-| 配置项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `ADB_SERIAL` | `127.0.0.1:5559` | ADB 设备序列号或模拟器连接地址 |
-| `ADB_EXECUTABLE` | `adb` | ADB 命令或可执行文件路径 |
-| `GAME_PACKAGE_NAME` | `com.supercell.boombeach` | 国际服游戏包名 |
-| `TEMPLATE_DIR` | `template/` | 模板图片目录 |
-| `SCREENSHOT_DIR` | `_debug/screenshots/` | 截图和运行调试图保存目录 |
-| `LOG_FILE` | `_debug/logs/bbma.log` | 主流程日志文件路径 |
-| `OUTPUT_DIR` | `outputs/` | 命中可视化图片输出目录 |
-| `LEVEL_GRID_SIZES` | `1: 3` 到 `50: 10` | 各海域对应的菱形网格边长 |
-| `SUBMARINES` | `1` 到 `50` | 各海域潜艇长度列表；后续海域需手动填写 |
-| `USE_SAVED_POINTS` | `True` | 是否优先使用 `save_points/points.json` 中的人工点位 |
-| `SAVED_POINTS_FILE` | `save_points/points.json` | 固定点位 JSON 文件 |
-| `DEFAULT_MATCH_THRESHOLD` | `0.85` | 默认模板匹配阈值 |
-| `DEFAULT_TEMPLATE_SHAPE_WEIGHT` | `0.9` | 模板形状相似度权重 |
-| `DEFAULT_TEMPLATE_SHAPE_POWER` | `3.0` | 模板形状相似度放大系数 |
-| `LOG_LEVEL` | `INFO` | 日志级别 |
-
-连接设备前可以先检查 ADB：
+<details>
+<summary>已安装 Git，也可以用命令下载</summary>
 
 ```powershell
-adb devices
+git clone https://github.com/lxfj/BoomBeach.git
+Set-Location BoomBeach
+```
+
+然后从上面的第 3 步继续。下文命令都在项目根目录运行。
+
+</details>
+
+## 离线试跑
+
+不需要安装 ADB 或启动模拟器。先识别随项目附带的棋盘，再用配套的测试命中图生成点击预览。
+
+```powershell
+.\.venv\Scripts\python.exe detect_level.py --image save_points/imgs/7.png
+.\.venv\Scripts\python.exe auto_click.py --screen save_points/imgs/7.png --map docs/images/demo-map-7.png --preview preview-7.png
+```
+
+第一条应输出 `7`。第二条应显示「19 个红格 · 跳过 0 格 · 待点击 19 格」和「预览完成，未发送点击」。打开项目目录中的 `preview-7.png`，黄圈数字就是点击顺序。重复运行时换个输出文件名，或省略 `--preview preview-7.png`。
+
+| [示例命中图](docs/images/demo-map-7.png) | [独立窗口预览](docs/images/preview.png) |
+| --- | --- |
+| ![7 号海域测试命中图，红格表示目标位置](docs/images/demo-map-7.png) | ![独立点击窗口在棋盘上标出 19 个黄圈](docs/images/preview.png) |
+
+示例使用离线测试数据。不同场次的同一海域可能有不同布局，**不要把示例图或旧图用于实机点击**。
+
+## 连接模拟器
+
+1. 开启模拟器的 ADB 调试，记下当前实例的端口。建议将游戏设为中文、横屏 **1280 × 720**，重启后以实际截图尺寸为准。
+2. 如果命令行找不到 `adb`，下载 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools?hl=zh-cn)，解压后将含 `adb.exe` 的文件夹加入用户环境变量 `Path`，重新打开 PowerShell。
+3. 以下命令使用项目默认地址 `127.0.0.1:5559`。如果端口不同，将示例和控制台「设备地址」一起改成实际值，点「保存配置」。命令行主程序也会读取 [config.py](config.py) 中的 `ADB_SERIAL`。
+
+```powershell
+adb version
 adb connect 127.0.0.1:5559
-```
-
-如果设备地址与 `127.0.0.1:5559` 不同，可在桌面控制台填写实际地址并保存，也可修改 `config.py` 中的 `ADB_SERIAL`。
-
-弱网和断网控制依赖 root shell，运行 main.py 前建议确认：
-
-```powershell
-
+adb devices
 adb -s 127.0.0.1:5559 shell id -u
 ```
 
-输出 `0` 表示当前 ADB shell 已具备 root 权限。输出 `2000` 表示当前为普通 shell，仍可用「截图与模板工具」检查画面。以游戏横屏截图的实际尺寸为准，部分模拟器的 `wm size` 会显示竖屏尺寸。
-
-### 声呐活动入口
-
-默认使用 `template/sonar_pic_alive.png` 定位活动卡片。卡片未出现在当前画面时，脚本会分段滚动并反向搜索。找到卡片后，脚本按图片中心和配置偏移计算点击位置。按钮未完整露出时，会微调滚动并重新识图。达到搜索上限仍找不到卡片时，本次入口定位失败。
-
-- `SONAR_ENTRY_THRESHOLD = 0.85` 是卡片匹配阈值。
-- `SONAR_ENTRY_CLICK_OFFSET = (110, 95)` 表示从模板中心向右 110、向下 95 像素点击。模板和偏移在国际服 63.211 的 `1280x720` 画面验证过。
-- `ACTIVITY_SCROLL_DISTANCE` 控制单次手势的像素距离，`ACTIVITY_SCROLL_MAX_SWIPES` 控制向下翻的次数上限。反向搜索最多执行两倍次数。
-- 设置 `SONAR_ENTRY_USE_IMAGE = False` 可恢复原有固定坐标流程。坐标见 `ACTIVITY_LIST_SWIPE` 和 `ACTIVITY_DETAIL_POINT`。
-
-## 使用方法
-
-### 桌面控制台
-
-Windows 安装依赖后可双击 `start_gui.cmd`。启动器优先使用项目目录的 `.venv`，否则使用系统的 `python`。也可在终端运行 `python gui.py`。
-
-在游戏里打开声呐活动，等顶部显示「X号海域」。控制台启动时会自动识别并填写当前海域。若第一帧未能识别，程序会等待半秒再读一帧。切换海域或设备后，点编号旁的「自动识别」重新读取。识别只读取画面，不会点击游戏、更改网络规则或开始探索。
-
-支持中文版的 1 至 50 号海域。识别依赖 `save_points/imgs/1.png` 至 `10.png` 中的标题字形，无需安装 OCR 软件。若标题被遮挡或识别失败，原输入保持不变，可手动修改。设备地址和日志级别保存在 `config.py`。
-
-如只需要读取编号，可在项目目录运行 `python detect_level.py`。也可运行 `python detect_level.py --image "截图.png"` 离线识别图片，成功时只输出编号。
-
-控制台显示任务日志和探索进度，完成后可预览最末一关的命中图。启动探索前请先关闭调试工具。探索期间关闭控制台会等待任务结束。需要人工确认是否恢复网络时，控制台会显示确认对话框。
-
-控制台启动探索后会按完整流程连续执行：自动识别当前海域（若输入框里的编号与画面标题不一致会提示错误并停止）→ 弱网探索并输出 `outputs/hit_map_level_<N>.png` → 关闭弱网恢复普通网络 → 自动按命中图点击红格 → 胜利后点击继续进入下一号海域并重复，直到 50 号海域、单关模式或出错停止。自动点击会消耗游戏内的单发道具；执行前请确认棋盘完整显示、没有弹窗遮挡，且右下角蓝色单发道具处于选中状态。
-
-### 命令行
-
-如果探测异常中断并保留了 DROP，程序会弹出 Windows 是/否对话框，询问是否按你的人工判断恢复普通网络。选择“是”后只清除 REJECT/DROP 并复查 IPv4/IPv6 规则，不会识别、点击、启动或登录游戏；选择“否”则保持现场不变，不需要运行任何恢复命令。
-
-1. 启动安卓模拟器或连接安卓设备，分辨率为 `1280x720`。
-2. 确认设备已登录到游戏主界面（或已打开声呐活动详情页），且声呐活动正在进行。自动点击前请确认右下角蓝色单发道具已选中、没有弹窗遮挡。
-3. 确认 `template/` 目录下的模板图片能匹配当前界面。
-4. 直接运行主程序即可自动识别当前画面顶部的「X号海域」并开始完整流程：
+- `adb devices` 中，目标地址右侧应显示 `device`。
+- `id -u` 返回 `0` 表示当前 ADB shell 已有 root 权限。返回 `2000` 仍可截图和识别。完整探索需要 root 和兼容的网络控制功能，启动时会尝试 `adb root`，失败就停止。
+- 进入声呐活动，等顶部显示完整的「X号海域」。用下面的命令核对设备和画面，输出应与游戏中的数字一致。
 
 ```powershell
-python main.py
+.\.venv\Scripts\python.exe detect_level.py --serial 127.0.0.1:5559
 ```
 
-可选参数：
+## 开始探索
+
+先关闭弹窗和调试窗口，保持完整棋盘与左侧潜艇图标可见，选中右下角**蓝色单发道具**，确认它带有白色边框。运行期间不要拖动棋盘、切换分辨率或手动点击。
+
+### 先跑一关
+
+在当前海域棋盘上启动。程序会识别编号、探索并保存命中图，恢复普通网络后按图点击，确认胜利后停止。
 
 ```powershell
-# 手动指定起始海域（后续仍自动进入下一关）
-python main.py --level 7
-
-# 只探索并点击当前海域，胜利后不进入下一关
-python main.py --no-next
+.\.venv\Scripts\python.exe main.py --no-next
 ```
 
-主流程会为每个海域保存命中可视化图片：
+**单关模式也会消耗道具。** 如果起始画面已经显示胜利，程序可能先进入下一海域。首次运行请从尚未结算的棋盘开始。
 
-```text
-outputs/hit_map_level_<level>.png
-```
+### 用控制台连续运行
 
-自动点击结果要求与当前海域标题一致，并会在胜利后自动点击「点击任意位置以继续」、等待下一号海域标题出现。若标题被遮挡、下一关编号与预期不符、道具未选中或超时未出现下一关，程序会明确报错并停止，不会盲目点击。按 `Ctrl+C` 可中止；没有待发送探测请求时会恢复普通网络。
+1. 双击 `start_gui.cmd`。核对「设备地址」和「当前海域」。切换设备或关卡后，点「自动识别」。若识别失败，先检查标题，也可以手动填入当前编号。
+2. 核对编号后，可以停留在棋盘上，也可以返回[能看到活动入口的游戏主界面](docs/images/home.png)。关闭调试工具，点「保存并开始探索」。
+3. 在「运行日志」和底部进度条查看进展。每关胜利后程序会点击继续，直到 50 号海域或发生错误。完成后在「结果预览」查看最后一关，点「打开结果目录」查看各关图片。
 
-日志文件会保存到：
+![控制台示例，识别出 7 号海域后可以开始探索](docs/images/console.png)
 
-```text
-_debug/logs/bbma.log
-```
+如果只想保存设备地址和日志级别，点「保存配置」。控制台的「保存并开始探索」默认连续运行，单关请使用上面的命令。
 
-运行过程中的点击前后截图会保存到：
+<details>
+<summary>用命令行连续运行或核对指定编号</summary>
 
-```text
-_debug/screenshots/run_debug/
-```
-
-## 支持自定义海域
-
-目前已完全支持 1 至 50 号海域的自动化搜索算法探索。若想手动支持后续海域，需要补充潜艇长度和人工点位：
-
-1. 修改 `config.py` 中的 `SUBMARINES`，填写目标海域的潜艇长度列表。潜艇长度可在声呐界面左侧查看。
-2. 模拟器进入目标声呐界面，进入即可，不要手动拖放或缩放海域视角。
-3. 修改 `take_screenshot.py` 中的保存路径，将截图保存为 `save_points/imgs/<海域编号>.png`，例如 `save_points/imgs/12.png`，然后运行：
+以下命令任选一条。`--level 7` 会核对起始编号，无法跳关。如果显示的编号与指定值不同，程序会停止并提示核对。
 
 ```powershell
-python take_screenshot.py
+# 从自动识别到的当前海域连续运行
+.\.venv\Scripts\python.exe main.py
+
+# 确认当前为 7 号海域后连续运行
+.\.venv\Scripts\python.exe main.py --level 7
+
+# 只处理当前的 7 号海域
+.\.venv\Scripts\python.exe main.py --level 7 --no-next
 ```
 
-4. 使用点位校准工具打开刚才保存的截图，调整定位并保存：
+</details>
 
-```powershell
-python _debug/point_editor.py
-```
+### 已有本局命中图
 
-完成以上设置后即可支持自定义海域。懒得配置的话，可以等待作者后续更新。
+确认主流程已经退出、游戏联网正常。双击 `start_auto.cmd`，窗口会按屏幕编号查找 `outputs/hit_map_level_7.png` 这样的文件。核对黄圈和本局命中图后，点「按预览自动点击」。独立窗口只处理当前一张图，不会探索或自动进入下一关。详见[预览、等待新图和中断后继续](AUTO_CLICK.md)。
 
-## 人工点位
+## 停止和恢复
 
-主流程默认 `USE_SAVED_POINTS = True`，会优先读取 `save_points/points.json`：
-
-- 固定点位包含关卡截图路径、网格边长、图片尺寸、大菱形四角和每个小格中心点。
-
-人工校准点位：
-
-```powershell
-python _debug/point_editor.py
-```
-
-点位校准GUI工具支持拖动外层大菱形四角、拖动每个小菱形中心点、重新规划海域棱形中心点，并保存到 `save_points/points.json`。
-
-## 弱网控制
-
-当前主流程已通过 ADB root + iptables 自动实现游戏网络控制，不再需要 QNET。脚本在进入活动前开启游戏弱网，在重启游戏和退出脚本时关闭弱网。
-
-项目同时提供 REJECT 断网能力。REJECT 使用独立 `BBMA_REJECTNET` 链，它并不会关闭整机 Wi-Fi 或移动数据。
-
-也可以单独启动弱网/断网调试工具：
-
-```powershell
-python _debug/weak_network_gui.py
-```
-
-弱网调试工具支持以下操作，并读取对应 iptables/ip6tables 诊断信息：
-
-- `开启弱网(DROP)`
-- `关闭弱网(DROP)`
-- `开启断网(REJECT)`
-- `关闭断网(REJECT)`
-
-专用日志保存到：
-
-```text
-_debug/logs/weak_network_gui.log
-```
-
-## 图片说明
-
-启动脚本前需手动登录进主界面（如图）：
-<p align="left"><img src="docs/images/home.png" height="400"></p>
-
-最终输出示例，红色方框即为潜艇：
-<p align="left"><img src="docs/images/hit_map_level_18.png" height="400"></p>
-
-## 调试工具
-
-截图调试和模板裁剪 GUI：
-
-```powershell
-python _debug/debug_gui.py
-```
-
-常见用途：
-
-- 自动点击位置不准时，查看鼠标实时坐标，左键单击标点，或输入 x/y 坐标跳转标记。
-- 需要完整模拟器画面时，直接保存当前完整截图，避免拖拽裁剪漏掉边缘像素。
-- 需要取消时，右键点标记可删除标记，右键空白或 ROI 区域可清除当前 ROI。
-- 新设备或新分辨率适配时，可根据自己的模拟器左键拖拽（亦可查看查看 ROI 的 `x, y, w, h`）选中 ROI 后保存到 `template/` 下，更新关键模板。
-
-人工点位校准 GUI：
-
-```powershell
-python _debug/point_editor.py
-```
-
-弱网与断网开关、诊断 GUI：
-
-```powershell
-python _debug/weak_network_gui.py
-```
-
-## 模板图片说明
-
-当前主流程会使用以下模板：
-
-| 文件 | 用途 |
-| --- | --- |
-| `template/activity_button.png` | 活动入口按钮 |
-| `template/login.png` | 登录按钮 |
-| `template/quit_activity.png` | 活动详情页退出按钮 |
-| `template/ship.png` | 母舰图标 |
-| `template/retry.png` | 断网重试图标 |
-| `template/ship.png` | 战斗母舰图标(暂未使用) |
-| `template/sonar_pic_alive.png` | 声呐活动界面图标(暂未使用) |
-| `template/win.png` | 识别新出现的胜利徽章，避免结算动画遮挡最后一格造成误判 |
-
-`template/qnet_button_off.png`，为旧版 QNET 流程参考；当前主流程不再依赖该模板。
-
-如果界面发生变化、分辨率不同或模板匹配失败，需要重新裁剪对应模板。
-
-## 输出与调试文件
-
-- `outputs/`：主流程结果图。
-- `_debug/screenshots/`：运行过程中的截图和中间图。
-- `_debug/screenshots/run_debug/`：点击前后截图、退出按钮匹配调试图。
-- `_debug/logs/bbma.log`：主流程日志文件。
-- `_debug/logs/weak_network_gui.log`：弱网调试 GUI 日志文件。
+- **命令行**可按 `Ctrl+C` 中止，等待清理结束。**控制台**关闭时会等待正在执行的任务结束，关窗口不会立即停止点击。
+- **独立点击窗口**点「停止」即可取消等待或阻止后续点击。已发出的点击无法撤销。
+- 如果提示「人工恢复网络」，先核对游戏状态。选择「是」会尝试清理网络规则并复查，恢复联网可能提交尚未完成的操作并消耗道具。选择「否」可能保留弱网。若游戏仍无法联网，结束任务后用控制台「网络诊断工具」检查状态，见[网络恢复](docs/REFERENCE.md#网络恢复)。
 
 ## 常见问题
 
-### 找不到 ADB 设备
+| 现象 | 优先检查 |
+| --- | --- |
+| 双击窗口闪退、缺少 `cv2` 或 `PyQt6` | 在项目目录重新执行安装步骤。运行 `.\.venv\Scripts\python.exe gui.py` 可直接看到报错。 |
+| 设备显示 `offline` 或连接超时 | 确认模拟器实例、调试开关和端口，重新执行 `adb connect` 和 `adb devices`。 |
+| 海域未识别、开始按钮呈灰色 | 保持中文标题完整，等动画结束再点「自动识别」。编号须在 1 至 50 之间。 |
+| 提示找不到命中图 | 新下载的项目没有本局结果。先用离线示例，或运行主流程。独立窗口不会生成命中图。 |
+| 网格不匹配、点击位置偏移 | 恢复 1280 × 720 横屏，检查视角和遮挡，再按[校准说明](docs/REFERENCE.md#点位校准)检查四角。 |
+| 中断或提示未确认命中 | 查看 `_debug/logs/bbma.log` 和 `_debug/screenshots/run_debug/`。先核对已翻开的格子，避免重复点击。 |
 
-先运行：
+每关结果保存在 `outputs/hit_map_level_<编号>.png`。同号结果可能被覆盖，需要保留时请先另存。分享日志或截图前请检查其中的设备和账号信息。
 
-```powershell
-adb devices
-```
+## 许可与说明
 
-如果没有设备，检查模拟器是否开启 ADB，或重新执行：
+Copyright (c) 2026 GameMainKH。项目仅允许非商业用途，完整版权声明、许可条件和免责声明见 [LICENSE](LICENSE)。
 
-```powershell
-adb connect <设备地址>
-```
-
-然后同步修改 `config.py` 中的 `ADB_SERIAL`。
-
-### 无法开启弱网或断网
-
-可能原因：
-
-- 当前设备不支持 `adb root`。
-- `adb shell id -u` 输出不是 `0`。
-- 设备缺少 `iptables`。
-- 游戏包名配置不正确，导致无法读取 UID。
-
-主流程启动时会执行 `adb.ensure_root_shell()`。如果无法获得 root shell，脚本会中止，避免弱网或断网控制弹出授权窗口或残留异常状态。
-
-如果 REJECT 断网效果不明显，优先使用 `_debug/weak_network_gui.py` 查看 REJECT 诊断，确认 `BBMA_REJECTNET` 跳转规则和链内规则是否存在并被命中。
-
-### 模板匹配失败
-
-可能原因：
-
-- 模板图片与当前分辨率不一致（请设置为1280*720）。
-- 模板区域裁剪过大或包含动态背景。
-
-可以使用 `_debug/debug_gui.py` 左键拖拽 ROI 并保存为模板，再适当调整 `DEFAULT_MATCH_THRESHOLD`。
-
-### 菱形网格识别失败
-
-可能原因：
-
-- 截图中网格区域被遮挡。
-- 当前画面不是活动详情页。
-- 使用了特殊的海岛基地皮肤（建议换为原版）。
-- 当前关卡没有人工点位，且自动识别没有找到稳定外框。
-
-建议优先使用 `_debug/point_editor.py` 为该关卡保存人工点位。也可以查看 `_debug/screenshots/` 下的中间图片，确认程序检测到的外框是否正确。
-
-## License
-
-本项目源码公开，仅允许非商业用途。
-
-未经作者书面授权，禁止将本项目用于商业产品、付费服务、商业自动化、商业代练、商业测试、商业运营、二次售卖或任何直接/间接盈利场景。
-
-详见 [LICENSE](./LICENSE)。
+> 本项目仅用于图像识别、自动化流程和个人学习研究。使用前请确认不会违反目标应用的用户协议或平台规则。请自觉在24小时后删除。
+> 建议有 Python 或自动化工具开发基础的人员使用，使用本软件的风险完全由用户自行承担，作者不对任何直接或间接损失承担责任。
