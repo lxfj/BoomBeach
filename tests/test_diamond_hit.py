@@ -22,6 +22,33 @@ class RealTileClassificationTests(unittest.TestCase):
         self.assertGreaterEqual(result.score, 0.85)
         self.assertGreater(result.edge_density, 0.2)
 
+    def test_empty_water_with_small_glint_is_not_hit(self):
+        before = read_image(FIXTURES_DIR / "glint_false_hit_before.png")
+        after = read_image(FIXTURES_DIR / "glint_false_hit_after.png")
+
+        result = classify_diamond_hit(before, after, (75, 65))
+
+        self.assertEqual(result.state, "miss")
+        self.assertFalse(is_diamond_hit(before, after, (75, 65)))
+
+    def test_dimmed_preview_empty_water_in_bright_region_is_miss(self):
+        before = read_image(FIXTURES_DIR / "dim_preview_empty_before.png")
+        after = read_image(FIXTURES_DIR / "dim_preview_empty_after.png")
+
+        result = classify_diamond_hit(before, after, (75, 65))
+
+        self.assertEqual(result.state, "miss")
+        self.assertLess(result.score, 0.3)
+
+    def test_dimmed_preview_debris_is_still_hit(self):
+        before = read_image(FIXTURES_DIR / "dim_preview_hit_before.png")
+        after = read_image(FIXTURES_DIR / "dim_preview_hit_after.png")
+
+        result = classify_diamond_hit(before, after, (75, 65))
+
+        self.assertEqual(result.state, "hit")
+        self.assertGreater(result.score, 0.85)
+
     def test_dark_empty_water_hole_is_miss(self):
         before = read_image(FIXTURES_DIR / "miss_cell_before.png")
         after = read_image(FIXTURES_DIR / "miss_cell_after.png")

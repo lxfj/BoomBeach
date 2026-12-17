@@ -4,7 +4,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from PyQt6.QtCore import QProcess
 from PyQt6.QtWidgets import QApplication
 from gui import MainWindow
@@ -12,6 +12,40 @@ from utils.gui_config import load_config, save_config
 
 
 class GuiTests(unittest.TestCase):
+    def test_level_recognition_does_not_save_settings_or_start_game(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        proc = Mock()
+        proc.readAllStandardOutput.return_value = b"18\n"
+        proc.readAllStandardError.return_value = b""
+        with patch.object(window, "new_process", return_value=proc), patch.object(window, "save_settings") as save:
+            window.detect_button.click()
+            self.assertFalse(window.detect_button.isEnabled())
+            self.assertIn("detect_level.py", proc.start.call_args.args[1][1])
+            window.level_detected(0, QProcess.ExitStatus.NormalExit)
+            save.assert_not_called()
+        self.assertEqual(window.level.value(), 18)
+        self.assertTrue(window.start_button.isEnabled())
+        self.assertIsNone(window.process)
+
+    def test_level_recognition_preserves_manual_input(self):
+        for code, value, changed in [(2, b"", False), (0, b"51", False), (0, b"2", True)]:
+            with self.subTest(code=code, value=value, changed=changed):
+                window = MainWindow()
+                self.addCleanup(window.close)
+                window.level.setValue(9)
+                proc = Mock()
+                proc.readAllStandardOutput.return_value = value
+                proc.readAllStandardError.return_value = b""
+                with patch.object(window, "new_process", return_value=proc):
+                    window.detect_level()
+                    if changed:
+                        window.level.setValue(8)
+                    window.level_detected(code, QProcess.ExitStatus.NormalExit)
+                self.assertEqual(window.level.value(), 8 if changed else 9)
+                self.assertTrue(window.detect_button.isEnabled())
+                self.assertTrue(window.start_button.isEnabled())
+
     def test_progress_footer_updates_without_log_noise(self):
         window = MainWindow()
         window.show_progress(json.dumps({"description": "第 11 关探索", "current": 4,
@@ -53,6 +87,16 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(window.start_button.isEnabled())
         self.assertIsNone(window.process)
         window.close()
+
+    def test_result_marker_updates_preview_path(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.process = Mock()
+        window.process.isOpen.return_value = True
+        window.process.readAllStandardOutput.return_value = b"@@BBMA_RESULT@@C:/results/hit_map_level_5.png\n"
+        window.read_output()
+        self.assertEqual(window.result_path, "C:/results/hit_map_level_5.png")
+        window.process = None
 
     def test_save_config_preserves_other_expressions(self):
         with tempfile.TemporaryDirectory() as folder:

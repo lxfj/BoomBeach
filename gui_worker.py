@@ -53,7 +53,7 @@ def check_device():
     print("设备已连接，正在加载探索程序…", flush=True)
 
 
-def run_worker(level: int) -> int:
+def run_worker(level: int | None = None) -> int:
     def confirm_recovery():
         print("\n@@BBMA_CONFIRM_RECOVERY@@", flush=True)
         return sys.stdin.readline().strip() == "recover_yes"
@@ -69,9 +69,11 @@ def run_worker(level: int) -> int:
         main._show_manual_network_recovery_dialog = confirm_recovery
         print("主程序已就绪，开始检查 root 权限并执行探索。", flush=True)
         try:
-            result = main.run(level)
+            result = main.run(level) if level is not None else main.run()
         finally:
             set_progress_listener(None)
+        if result is not None:
+            print(f"@@BBMA_RESULT@@{result}", flush=True)
         return 0 if result is not None else 1
     except Exception as exc:
         print(f"任务启动或运行失败：{exc}", flush=True)
@@ -80,4 +82,4 @@ def run_worker(level: int) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_worker(int(sys.argv[1])))
+    raise SystemExit(run_worker(int(sys.argv[1]) if len(sys.argv) > 1 else None))

@@ -29,14 +29,17 @@ class DiamondHitConfig:
     gray_s_max: int = 78
     rgb_delta_max: int = 52
     # 空格点击后会变成深色海水，V 通道通常在 50~70；命中后的潜艇废墟约为 140~170。
-    # 下限过低会把整个深色空格都当成“灰色废墟”候选，造成大量假命中。
-    v_min: int = 85
+    # 弱网重进详情页时画面会整体变暗，右上方浅水区的空格 V 会升到 75~110，
+    # 若下限过低会把这片空水误判成“灰色废墟”。真实残骸像素中位 V 约 160~180。
+    v_min: int = 112
     v_max: int = 230
-    min_center_gray_ratio: float = 0.085
+    # 空格里的零星水面反光/浪花也可能产生少量灰白像素（实测中心灰比例约 0.09），
+    # 真正残骸的中心灰比例、连通块和边缘密度都明显更高（实测约 0.35 以上）。
+    min_center_gray_ratio: float = 0.20
     min_gray_excess: float = 0.045
-    min_component_ratio: float = 0.026
+    min_component_ratio: float = 0.16
     min_s_drop: float = 8.0
-    min_edge_density: float = 0.014
+    min_edge_density: float = 0.10
     hit_score_threshold: float = 0.58
     debug: bool = False
     debug_dir: str = "debug_diamond_pair"

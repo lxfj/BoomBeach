@@ -24,9 +24,12 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Boom Beach · 声呐控制台")
         self.resize(1120, 760)
         self.process = None
+        self.level_process = None
+        self.level_input_changed = False
         self.tool_processes = []
         self.close_pending = False
         self.run_level = None
+        self.result_path = None
         self.output_buffer = ""
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.config = load_config(ROOT / "config.py")
@@ -36,7 +39,7 @@ class MainWindow(QMainWindow):
         title = QLabel("声呐自动化控制台")
         title.setStyleSheet("font-size: 24px; font-weight: 600; padding: 12px 0;")
         layout.addWidget(title)
-        layout.addWidget(QLabel("启动前请登录游戏主界面，并确认设备分辨率为 1280 × 720。"))
+        layout.addWidget(QLabel("在声呐界面识别海域，确认编号后返回游戏主界面。建议分辨率 1280 × 720。"))
         split = QSplitter()
         layout.addWidget(split, 1)
         settings = QWidget()
@@ -45,12 +48,18 @@ class MainWindow(QMainWindow):
         self.serial = QLineEdit(self.config["ADB_SERIAL"])
         self.level = QSpinBox()
         self.level.setRange(0, self.config["MAX_LEVEL"])
-        self.level.setSpecialValueText("填写游戏内当前海域")
+        self.level.setSpecialValueText("手动填写")
+        self.detect_button = QPushButton("自动识别")
+        self.detect_button.setToolTip("只读取当前屏幕的海域标题，不点击游戏")
+        self.detect_button.clicked.connect(self.detect_level)
+        level_row = QHBoxLayout()
+        level_row.addWidget(self.level, 1)
+        level_row.addWidget(self.detect_button)
         self.log_level = QComboBox()
         self.log_level.addItems(["DEBUG", "INFO", "WARNING", "ERROR"])
         self.log_level.setCurrentText(self.config["LOG_LEVEL"])
         for label, widget in [("设备地址", self.serial),
-                              ("当前海域", self.level),
+                              ("当前海域", level_row),
                               ("日志级别", self.log_level)]:
             form.addRow(label, widget)
         self.settings = settings
@@ -92,7 +101,8 @@ class MainWindow(QMainWindow):
         controls = QHBoxLayout()
         self.start_button = QPushButton("保存并开始探索")
         self.start_button.setEnabled(False)
-        self.level.valueChanged.connect(lambda level: self.start_button.setEnabled(level > 0))
+        self.level.valueChanged.connect(self.level_edited)
+        self.serial.textChanged.connect(self.level_edited)
         self.start_button.clicked.connect(self.start_run)
         self.status = QLabel("就绪")
         controls.addWidget(self.start_button)
@@ -135,8 +145,57 @@ class MainWindow(QMainWindow):
         process.setProcessEnvironment(env)
         return process
 
+    def level_edited(self):
+        self.level_input_changed = True
+        self.start_button.setEnabled(
+            self.level.value() > 0 and self.process is None and self.level_process is None
+        )
+
+    def detect_level(self):
+        """使用输入框的地址读取当前海域，不保存设置或启动探索。"""
+        if self.level_process is not None or self.process is not None:
+            return
+        serial = self.serial.text().strip()
+        if not serial:
+            self.status.setText("请先填写设备地址")
+            return
+        process = self.new_process()
+        self.level_process = process
+        self.level_input_changed = False
+        self.detect_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.status.setText("正在读取海域标题…")
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        process.finished.connect(self.level_detected)
+        process.errorOccurred.connect(self.level_process_error)
+        process.start(sys.executable, ["-u", str(ROOT / "detect_level.py"), "--serial", serial])
+
+    def level_process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.level_detected(-1, QProcess.ExitStatus.CrashExit)
+
+    def level_detected(self, code, exit_status):
+        process, self.level_process = self.level_process, None
+        if process is None:
+            return
+        output = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
+        error = bytes(process.readAllStandardError()).decode("utf-8", errors="replace").strip()
+        process.deleteLater()
+        self.detect_button.setEnabled(True)
+        level = int(output) if re.fullmatch(r"[0-9]{1,2}", output) else 0
+        if self.level_input_changed:
+            message = "设备地址或海域已更改，已忽略本次识别结果"
+        elif code == 0 and exit_status == QProcess.ExitStatus.NormalExit and 1 <= level <= self.level.maximum():
+            self.level.setValue(level)
+            message = f"识别到 {level} 号海域，请核对编号"
+        else:
+            message = (error.splitlines()[-1] if error else "海域识别失败，请手动填写")
+        self.append_log(message + "\n")
+        self.status.setText(message)
+        self.start_button.setEnabled(self.level.value() > 0 and self.process is None)
+
     def start_run(self):
-        if self.process is not None or not self.level.value():
+        if self.process is not None or self.level_process is not None or not self.level.value():
             return
         if any(p.state() != QProcess.ProcessState.NotRunning for p in self.tool_processes):
             QMessageBox.warning(self, "调试工具仍在运行", "请先关闭调试工具，再启动探索，避免同时操作设备。")
@@ -144,6 +203,7 @@ class MainWindow(QMainWindow):
         if not self.save_settings():
             return
         self.run_level = self.level.value()
+        self.result_path = None
         self.preview.clear()
         self.preview.setText("正在探索，等待本次结果…")
         self.logs.clear()
@@ -174,6 +234,8 @@ class MainWindow(QMainWindow):
                 line, self.output_buffer = self.output_buffer.split("\n", 1)
                 if line.startswith("@@BBMA_PROGRESS@@"):
                     self.show_progress(line[len("@@BBMA_PROGRESS@@"):])
+                elif line.startswith("@@BBMA_RESULT@@"):
+                    self.result_path = line[len("@@BBMA_RESULT@@"):].strip()
                 elif line.strip() == "@@BBMA_CONFIRM_RECOVERY@@":
                     answer = QMessageBox.question(
                         self, "人工网络恢复",
@@ -222,7 +284,7 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(True)
         success = code == 0 and exit_status == QProcess.ExitStatus.NormalExit
         self.status.setText("探索完成" if success else f"任务失败（{code}），请查看日志")
-        path = ROOT / "outputs" / f"hit_map_level_{self.run_level}.png"
+        path = Path(self.result_path) if self.result_path else ROOT / "outputs" / f"hit_map_level_{self.run_level}.png"
         pixmap = QPixmap(str(path)) if success and path.exists() else QPixmap()
         if not pixmap.isNull():
             self.preview.setPixmap(pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -253,6 +315,9 @@ class MainWindow(QMainWindow):
             self.status.setText("任务仍在运行，完成后关闭窗口")
             event.ignore()
         else:
+            if self.level_process is not None:
+                self.level_process.kill()
+                self.level_process.waitForFinished(1000)
             event.accept()
 
 
@@ -261,6 +326,7 @@ def main():
     app.setStyle("Fusion")
     window = MainWindow()
     window.show()
+    window.detect_level()
     return app.exec()
 
 

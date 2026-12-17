@@ -1,10 +1,12 @@
 import atexit
+import argparse
 import signal
 from pathlib import Path
 from time import monotonic, sleep
 
 import numpy as np
 
+import auto_click
 from config import (
     ACTIVITY_ALIGN_DISTANCE,
     ACTIVITY_ALIGN_MAX_SWIPES,
@@ -16,8 +18,10 @@ from config import (
     ACTIVITY_SCROLL_MAX_SWIPES,
     ACTIVITY_SCROLL_SETTLE_SECONDS,
     ACTIVITY_SCROLL_START,
+    ADB_SERIAL,
     GAME_PACKAGE_NAME,
     LEVEL_GRID_SIZES,
+    MAX_LEVEL,
     OUTPUT_DIR,
     SCREENSHOT_DIR,
     SONAR_ENTRY_CLICK_OFFSET,
@@ -28,6 +32,7 @@ from config import (
     TEMPLATE_DIR,
     USE_SAVED_POINTS,
 )
+from detect_level import detect_level
 from save_points.points import read_saved_points, read_saved_quad
 from utils import AdbController, MatchResult, find_template, get_logger, is_diamond_hit
 from utils.diamond_centers import detect_diamond_centers
@@ -44,6 +49,7 @@ from utils.probe_protocol import (
     ProbeProtocolError,
     ProbeTransaction,
 )
+from utils.sonar_board import _closed_centers, normalize
 from utils.submarine_strategy import Cell, SubmarineStrategy, get_configured_submarines
 
 logger = get_logger(__name__)
@@ -58,8 +64,27 @@ RETRY_TEMPLATES = (RETRY_TEMPLATE, RETRY_LEGACY_TEMPLATE)
 
 RUN_DEBUG_DIR = SCREENSHOT_DIR / "run_debug"
 
+NEXT_LEVEL_TIMEOUT = 20.0
+NEXT_LEVEL_POLL_SECONDS = 0.5
+# 标题可能先于服务器确认“进入下一关”出现；先保持普通网络片刻再开 DROP 弱网。
+NEXT_LEVEL_SETTLE_SECONDS = 2.0
+# 探索最后一轮会重新进入活动详情；先等界面稳定再截图生成点击计划，避免读到入场动画。
+AUTO_CLICK_SETTLE_SECONDS = 1.5
+# 详情页棋盘逐格渲染：探测前和重进后都等闭合格数量连续两帧正确再判定命中。
+PROBE_BOARD_SETTLE_TIMEOUT = 8.0
+PROBE_BOARD_SETTLE_POLL_SECONDS = 0.4
+PROBE_OPEN_CHECK_TOLERANCE = 18.0
+# 重进活动详情时画面会从暗到亮淡入；亮度仍在变化说明还没稳定。
+PROBE_BRIGHTNESS_STABLE_DELTA = 2.0
+VICTORY_TIMEOUT = 10.0
+VICTORY_POLL_SECONDS = 0.5
+TITLE_DETECT_RETRIES = 2
+TITLE_DETECT_RETRY_SECONDS = 0.5
+
 _weak_network_cleanup_done = False
 _active_probe: "ProbeTransaction | None" = None
+# 本轮探索中每个已探测格子的真实反馈；自动点击发现误判时用它修正并继续探测。
+_explore_shots: dict[Cell, bool] = {}
 
 
 class ManualNetworkRecoveryError(RuntimeError):
@@ -72,7 +97,9 @@ def _has_pending_probe_request() -> bool:
 
 def enable_weak_network(second: float = 0) -> None:
     """开启游戏弱网，并按需等待网络状态生效。"""
+    global _weak_network_cleanup_done
     adb.enable_weak_network(GAME_PACKAGE_NAME)
+    _weak_network_cleanup_done = False
     if second > 0:
         sleep(second)
 
@@ -314,6 +341,7 @@ def handle_game_level(
     run_started_at: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """处理单个关卡：有潜艇配置时策略选点，缺少配置时回退逐格扫描。"""
+    _explore_shots.clear()
     adb.delay(1.5)
     grid_img = adb.read_screenshot()
     click_points, grid_quad = get_click_points(level, grid_img)
@@ -338,6 +366,15 @@ def handle_game_level(
         )
 
     return grid_img, grid_quad
+
+
+def _confirmed_hit_map(grid_size: int, strategy: SubmarineStrategy) -> list[list[int]]:
+    """按策略确认的潜艇格生成命中矩阵，避免把额外误判的命中格画进结果图。"""
+    hit_map = [[0] * grid_size for _ in range(grid_size)]
+    for ship in strategy.get_confirmed_ships():
+        for row, col in ship.cells:
+            hit_map[row][col] = 1
+    return hit_map
 
 
 def _scan_level_by_grid_order(
@@ -379,7 +416,8 @@ def _scan_level_by_grid_order(
             ),
         )
         for completed, (index, point, cell) in enumerate(targets, start=1):
-            _probe_cell(level, hit_map, cell, point, index)
+            hit = _probe_cell(level, hit_map, cell, point, index)
+            _explore_shots[cell] = hit
             update_fixed_progress(
                 bar,
                 current=completed,
@@ -443,6 +481,7 @@ def _scan_level_by_strategy(
             index = row * grid_size + col
             hit = _probe_cell(level, hit_map, cell, click_points[index], index)
             attempts += 1
+            _explore_shots[cell] = hit
             strategy.report_result(cell, hit)
             confirmed_lengths = [
                 ship.length for ship in strategy.get_confirmed_ships()
@@ -460,6 +499,8 @@ def _scan_level_by_strategy(
             )
 
         if strategy.done:
+            # 只保留策略确认的潜艇格，剔除误判的额外红格（总数必须等于潜艇总长度）。
+            hit_map[:] = _confirmed_hit_map(grid_size, strategy)
             logger.info("第 %s 关策略已确认全部潜艇，探测次数：%s", level, attempts)
         else:
             logger.warning(
@@ -507,6 +548,111 @@ def _probe_cell(
     raise AssertionError("探测重试循环意外结束")
 
 
+def _probe_closed_centers(image) -> np.ndarray | None:
+    """读取详情页中仍闭合的白色格子中心；图像不可用时返回 None。"""
+    if not isinstance(image, np.ndarray) or image.ndim != 3:
+        return None
+    try:
+        return _closed_centers(normalize(image))
+    except ValueError:
+        return None
+
+
+def _closed_centers_stable(
+    previous,
+    current,
+    tolerance: float = 3.0,
+    max_unmatched: int = 1,
+) -> bool:
+    """两帧闭合格中心基本一致；允许水花/上浮潜艇烟雾偶发多出一个伪轮廓。"""
+    if previous is None or current is None or not len(previous) or not len(current):
+        return False
+    if abs(len(previous) - len(current)) > max_unmatched:
+        return False
+    distances = np.linalg.norm(
+        current[:, None, :].astype(np.float32) - previous[None, :, :].astype(np.float32),
+        axis=2,
+    )
+    unmatched_current = int((distances.min(axis=1) > tolerance).sum())
+    unmatched_previous = int((distances.min(axis=0) > tolerance).sum())
+    return max(unmatched_current, unmatched_previous) <= max_unmatched
+
+
+def _closed_cell_near(
+    centers,
+    point: tuple[int, int],
+    tolerance: float = PROBE_OPEN_CHECK_TOLERANCE,
+) -> bool:
+    if centers is None or not len(centers):
+        return False
+    distances = np.linalg.norm(
+        centers.astype(np.float32) - np.asarray(point, dtype=np.float32),
+        axis=1,
+    )
+    return bool(distances.min() <= tolerance)
+
+
+def capture_settled_probe_board(
+    level: int,
+    *,
+    expected_closed: int | None = None,
+    clicked_point: tuple[int, int] | None = None,
+    output_path: Path | None = None,
+    timeout: float | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """等详情页棋盘连续两帧稳定后再截图。
+
+    未指定 expected_closed 时用于探测前取基线：关卡可能已有先前翻开的格子，
+    只要求闭合格数量稳定。指定后还要求数量与点击格已翻开状态同时满足，
+    用于确认重进后的预览结果已完整渲染，避免半渲染画面被误判为命中。
+    """
+    timeout = PROBE_BOARD_SETTLE_TIMEOUT if timeout is None else timeout
+    deadline = monotonic() + timeout
+    previous_centers = None
+    previous_brightness = None
+    previous_ready = False
+    while True:
+        image = adb.read_screenshot(output_path)
+        centers = _probe_closed_centers(image)
+        brightness = (
+            float(image.mean())
+            if isinstance(image, np.ndarray) and image.ndim == 3
+            else None
+        )
+        ready = centers is not None and len(centers) >= 4
+        if ready and expected_closed is not None:
+            # 上浮潜艇的烟雾/水花偶尔会产生一个额外伪轮廓，允许 ±1 的计数误差。
+            ready = abs(len(centers) - expected_closed) <= 1
+        if ready and clicked_point is not None:
+            # 点击的格子应已翻开；若它仍显示为闭合白格说明读到的不是本轮预览。
+            ready = not _closed_cell_near(centers, clicked_point)
+        brightness_stable = (
+            brightness is not None
+            and previous_brightness is not None
+            and abs(brightness - previous_brightness) <= PROBE_BRIGHTNESS_STABLE_DELTA
+        )
+        if (
+            ready
+            and previous_ready
+            and brightness_stable
+            and _closed_centers_stable(previous_centers, centers)
+        ):
+            return image, centers
+        previous_ready = ready
+        previous_centers = centers if ready else None
+        previous_brightness = brightness if ready else None
+        if monotonic() >= deadline:
+            logger.warning(
+                "第 %s 关详情页棋盘未在 %.1f 秒内稳定（闭合格 %s，预期 %s）",
+                level,
+                timeout,
+                None if centers is None else len(centers),
+                "任意" if expected_closed is None else expected_closed,
+            )
+            return image, centers
+        sleep(PROBE_BOARD_SETTLE_POLL_SECONDS)
+
+
 def _execute_probe_transaction(
     level: int,
     hit_map: list[list[int]],
@@ -531,9 +677,13 @@ def _execute_probe_transaction(
     x, y = point
 
     try:
-        before_img = adb.read_screenshot(RUN_DEBUG_DIR / "debug_before.png")
-
-        # 点击命令一旦发出，就保守地认为客户端可能已经暂存验证请求。
+        before_img, before_centers = capture_settled_probe_board(
+            level,
+            output_path=RUN_DEBUG_DIR / "debug_before.png",
+        )
+        if before_centers is None or len(before_centers) < 4:
+            raise ProbeNotReadyError("活动详情页棋盘尚未完整显示")
+        clicked_was_open = not _closed_cell_near(before_centers, (x, y))
         transaction.advance(ProbePhase.REQUEST_PENDING)
         adb.click(x, y)
         adb.delay(0.3)
@@ -547,7 +697,13 @@ def _execute_probe_transaction(
             )
 
         enter_activity(re_enter=True, max_retries=1)
-        after_img = adb.delay(1).read_screenshot(RUN_DEBUG_DIR / "debug_after.png")
+        expected_closed = len(before_centers) if clicked_was_open else len(before_centers) - 1
+        after_img, _ = capture_settled_probe_board(
+            level,
+            expected_closed=expected_closed,
+            clicked_point=(x, y),
+            output_path=RUN_DEBUG_DIR / "debug_after.png",
+        )
         transaction.advance(ProbePhase.RESULT_VISIBLE)
 
         hit = is_diamond_hit(before_img, after_img, (x, y))
@@ -721,41 +877,281 @@ def click_template(
     return True
 
 
-def main(level: int) -> Path | None:
-    """执行指定关卡的逻辑探测并输出命中图。"""
-    run_started_at = monotonic()
+def validate_level(level: int) -> int:
+    if isinstance(level, bool) or not isinstance(level, int) or not 1 <= level <= MAX_LEVEL:
+        raise ValueError(f"海域编号必须是 1 到 {MAX_LEVEL} 的整数：{level!r}")
+    return level
+
+
+def detect_current_level() -> int | None:
+    """读取当前画面顶部的海域标题，短暂遮挡时按配置补读一帧。"""
+    for attempt in range(TITLE_DETECT_RETRIES):
+        level = detect_level(adb.read_screenshot())
+        if level is not None:
+            return level
+        if attempt + 1 < TITLE_DETECT_RETRIES:
+            sleep(TITLE_DETECT_RETRY_SECONDS)
+    return None
+
+
+def resolve_start_level(requested_level: int | None) -> int:
+    """定位到活动详情页并确定起始海域；保留显式编号的手动入口。"""
+    screen = adb.read_screenshot()
+    detected = detect_level(screen)
+    if detected is not None and auto_click.has_victory(screen):
+        if detected >= MAX_LEVEL:
+            raise RuntimeError(f"当前停留在最高海域 {detected} 号海域胜利画面，流程已经结束。")
+        next_level = advance_to_next_level(detected)
+        if requested_level is not None and requested_level != next_level:
+            raise RuntimeError(
+                f"当前胜利画面为 {detected} 号海域，已进入 {next_level} 号海域，"
+                f"与指定 {requested_level} 号海域不一致；请使用自动识别或修正 --level。"
+            )
+        enable_weak_network(0.2)
+        return next_level
+
+    if detected is not None:
+        if requested_level is not None and requested_level != detected:
+            raise RuntimeError(
+                f"当前画面显示 {detected} 号海域，与指定 {requested_level} 号海域不一致；"
+                "请使用自动识别或修正 --level。"
+            )
+        # 已经在活动详情页，后续直接弱网探测；这里与 enter_activity 一致先开启弱网。
+        enable_weak_network(0.2)
+        return detected if requested_level is None else requested_level
+
+    if find_template(screen, ACTIVITY_BUTTON_TEMPLATE) is not None:
+        enter_activity()
+        detected = detect_current_level()
+        if detected is None:
+            raise RuntimeError(
+                "已进入声呐活动，但未识别到顶部“X号海域”标题；"
+                "请确认棋盘完整显示且标题未被弹窗遮挡后重试。"
+            )
+        if requested_level is not None and requested_level != detected:
+            raise RuntimeError(
+                f"当前画面显示 {detected} 号海域，与指定 {requested_level} 号海域不一致；"
+                "请使用自动识别或修正 --level。"
+            )
+        return detected if requested_level is None else requested_level
+
+    raise RuntimeError(
+        "未识别到海域标题，且画面中没有活动入口按钮；"
+        "请进入声呐活动详情页或返回游戏主界面后重试。"
+    )
+
+
+def explore_current_level(level: int, run_started_at: float) -> Path:
+    """执行单关弱网探索并保存命中可视化图片。"""
     grid_size = get_level_grid_size(level)
     hit_map = [[0] * grid_size for _ in range(grid_size)]
+    base_img, quad = handle_game_level(
+        level,
+        hit_map,
+        run_started_at=run_started_at,
+    )
+    out_path = OUTPUT_DIR / f"hit_map_level_{level}.png"
+    save_hit_map_image(base_img, quad, hit_map, out_path)
+    logger.info("命中矩阵：%s", hit_map)
+    logger.info("命中可视化图片已保存：%s", out_path)
+    return out_path
+
+
+def correct_miss_and_resume_exploration(level: int, miss: "auto_click.MissedTargetError") -> Path:
+    """自动点击确认某红格实际为空：修正探测结果并继续探测直到重新确认全部潜艇。"""
+    grid_size = get_level_grid_size(level)
+    miss_cell = (miss.row, miss.col)
+    _explore_shots[miss_cell] = False
+    logger.warning(
+        "自动点击确认第 %s 行第 %s 列实际未命中，修正命中图并继续探测。",
+        miss.row + 1,
+        miss.col + 1,
+    )
+
+    submarines = get_configured_submarines(level, SUBMARINES)
+    if submarines is None:
+        raise RuntimeError(f"{level} 号海域缺少潜艇配置，无法在命中误判后继续探测。")
+
+    strategy = SubmarineStrategy(grid_size, submarines)
+    for shot_cell, shot_hit in list(_explore_shots.items()):
+        strategy.report_result(shot_cell, shot_hit)
+
+    grid_img = adb.read_screenshot()
+    click_points, grid_quad = get_click_points(level, grid_img)
+    hit_map = [[0] * grid_size for _ in range(grid_size)]
+    for (row, col), shot_hit in _explore_shots.items():
+        if shot_hit:
+            hit_map[row][col] = 1
+
+    max_attempts = grid_size * grid_size
+    attempts = 0
+    while not strategy.done and attempts < max_attempts:
+        cell = strategy.choose_next_cell()
+        if cell is None:
+            break
+        attempts += 1
+        row, col = cell
+        index = row * grid_size + col
+        point = click_points[index]
+        if cell in _explore_shots:
+            strategy.report_result(cell, _explore_shots[cell])
+            continue
+        _, centers = capture_settled_probe_board(level)
+        if centers is None or len(centers) < 4:
+            # 活动详情可能已自动关闭，重新进入后再继续判断。
+            enter_activity()
+            _, centers = capture_settled_probe_board(level)
+        if centers is None or len(centers) < 4:
+            raise ProbeNotReadyError("活动详情页棋盘未显示，无法继续探测。")
+        if not _closed_cell_near(centers, point):
+            # 该格已经被真实翻开：只能按现有命中图判断，不能再用探测预览。
+            hit = hit_map[row][col] == 1
+            logger.info(
+                "第 %s 关格子 %s 已处于翻开状态，按命中图记为%s。",
+                level,
+                cell,
+                "击中" if hit else "未击中",
+            )
+        else:
+            hit = _probe_cell(level, hit_map, cell, point, index)
+        _explore_shots[cell] = hit
+        strategy.report_result(cell, hit)
+
+    if not strategy.done:
+        raise RuntimeError(f"{level} 号海域修正命中图后仍未能确认全部潜艇。")
+
+    hit_map = _confirmed_hit_map(grid_size, strategy)
+    out_path = OUTPUT_DIR / f"hit_map_level_{level}.png"
+    save_hit_map_image(grid_img, grid_quad, hit_map, out_path)
+    logger.info("修正后的命中矩阵：%s", hit_map)
+    logger.info("修正后的命中可视化图片已保存：%s", out_path)
+    return out_path
+
+
+def restore_network_before_auto_click() -> None:
+    """探索正常结束后关闭 DROP，确保自动点击的伤害请求能正常提交。"""
+    if _has_pending_probe_request():
+        transaction = _active_probe
+        raise ProbeProtocolError(
+            "仍存在待发送探测请求，禁止关闭弱网进行自动点击："
+            f"cell={transaction.cell if transaction else None} "
+            f"phase={transaction.phase.name if transaction else None}"
+        )
+    cleanup_weak_network("探索完成，准备自动点击")
+    if not _weak_network_cleanup_done:
+        raise RuntimeError("恢复普通网络失败，已取消自动点击。")
+
+
+def wait_for_victory(timeout: float | None = None):
+    """点击完最后一格后等待胜利动画与徽章出现；超时返回 None。"""
+    timeout = VICTORY_TIMEOUT if timeout is None else timeout
+    deadline = monotonic() + timeout
+    while True:
+        screen = adb.read_screenshot()
+        if auto_click.has_victory(screen):
+            return screen
+        if monotonic() >= deadline:
+            return None
+        sleep(VICTORY_POLL_SECONDS)
+
+
+def auto_click_current_level(level: int, victory_timeout: float | None = None) -> str:
+    """按已保存的命中图点击当前海域，并确认最终出现胜利画面。"""
+    serial = getattr(adb, "serial", ADB_SERIAL)
+
+    def log(message: str) -> None:
+        logger.info("自动点击 | %s", message)
+
+    result = auto_click.run_task(serial, execute=True, log=log)
+    logger.info("自动点击结束：%s", result)
+    if wait_for_victory(victory_timeout) is None:
+        raise RuntimeError(f"{level} 号海域自动点击结束，但未识别到胜利画面：{result}")
+    return result
+
+
+def advance_to_next_level(current_level: int, timeout: float = NEXT_LEVEL_TIMEOUT) -> int:
+    """点击胜利画面继续，等待下一号海域的棋盘标题出现。"""
+    if current_level >= MAX_LEVEL:
+        raise ValueError(f"{current_level} 号海域已是最高海域，没有下一关。")
+    next_level = current_level + 1
+    screen = adb.read_screenshot()
+    if not auto_click.has_victory(screen):
+        raise RuntimeError(f"未识别到 {current_level} 号海域胜利画面，无法进入下一关。")
+    x, y = auto_click.victory_continue_point(screen)
+    logger.info("识别到 %s 号海域胜利，点击继续 (%s, %s)，等待 %s 号海域", current_level, x, y, next_level)
+    adb.click(x, y)
+
+    deadline = monotonic() + timeout
+    while True:
+        frame = adb.read_screenshot()
+        detected = detect_level(frame)
+        if detected == next_level:
+            # 进入下一关的界面切换是本地先完成，服务器同步仍在普通网络下进行；
+            # 若立刻开启 DROP 弱网，同步请求会丢失，重试后回退到上一关胜利画面。
+            sleep(NEXT_LEVEL_SETTLE_SECONDS)
+            logger.info("已进入 %s 号海域。", next_level)
+            return next_level
+        if detected is not None and detected not in (current_level, next_level):
+            raise RuntimeError(
+                f"点击胜利画面继续后识别到 {detected} 号海域，与预期 {next_level} 号海域不符。"
+            )
+        if monotonic() >= deadline:
+            raise RuntimeError(
+                f"点击胜利画面继续后，在 {timeout:g} 秒内未识别到 {next_level} 号海域。"
+            )
+        sleep(NEXT_LEVEL_POLL_SECONDS)
+
+
+def main(level: int | None = None, *, auto_next: bool = True) -> Path:
+    """自动识别当前海域，弱网探索、保存命中图并自动点击；默认连续进入下一关。"""
+    if level is not None:
+        validate_level(level)
+    run_started_at = monotonic()
+    last_output: Path | None = None
     try:
         disable_weak_network()
+        current_level = resolve_start_level(level)
 
-        if find_template(adb.read_screenshot(), ACTIVITY_BUTTON_TEMPLATE) is None:
-            logger.error("当前不在海岛主界面，无法启动脚本")
-            return None
+        while True:
+            logger.info("开始处理 %s 号海域。", current_level)
+            last_output = explore_current_level(current_level, run_started_at)
+            restore_network_before_auto_click()
+            sleep(AUTO_CLICK_SETTLE_SECONDS)
+            while True:
+                try:
+                    auto_click_current_level(current_level)
+                    break
+                except auto_click.MissedTargetError as exc:
+                    logger.warning("自动点击：%s", exc)
+                    enable_weak_network(0.2)
+                    last_output = correct_miss_and_resume_exploration(current_level, exc)
+                    restore_network_before_auto_click()
+                    sleep(AUTO_CLICK_SETTLE_SECONDS)
 
-        enter_activity()
-        base_img, quad = handle_game_level(
-            level,
-            hit_map,
-            run_started_at=run_started_at,
-        )
-        out_path = OUTPUT_DIR / f"hit_map_level_{level}.png"
-        save_hit_map_image(base_img, quad, hit_map, out_path)
-        logger.info("命中矩阵：%s", hit_map)
-        logger.info("命中可视化图片已保存：%s", out_path)
-        return out_path
+            if not auto_next:
+                logger.info("%s 号海域胜利，单关模式停止。", current_level)
+                break
+            if current_level >= MAX_LEVEL:
+                logger.info("%s 号海域胜利，已达到最高海域 %s，流程结束。", current_level, MAX_LEVEL)
+                break
+
+            next_level = advance_to_next_level(current_level)
+            enable_weak_network(0.2)
+            current_level = next_level
+
+        return last_output
     finally:
         logger.info("脚本总运行时间：%s", format_elapsed(monotonic() - run_started_at))
 
 
-def run(level: int) -> Path | None:
+def run(level: int | None = None, *, auto_next: bool = True) -> Path:
     """命令行与 GUI 共用的入口，负责权限检查和退出清理。"""
     # 权限检查失败时尚未修改网络，避免退出清理再次触发权限检查。
     adb.ensure_root_shell()
     register_exit_cleanup()
     try:
         cleanup_reject_network("主流程启动")
-        return main(level)
+        return main(level, auto_next=auto_next)
     except BaseException:
         if _has_pending_probe_request():
             offer_manual_network_recovery()
@@ -766,5 +1162,15 @@ def run(level: int) -> Path | None:
 
 
 if __name__ == "__main__":
-    level = 2
-    run(level)
+    parser = argparse.ArgumentParser(
+        description="自动识别当前海域，执行弱网探索与自动点击；胜利后自动进入下一关。"
+    )
+    parser.add_argument("--level", type=int, help="手动指定起始海域；默认自动识别当前画面标题")
+    parser.add_argument("--no-next", action="store_true", help="只处理当前海域，胜利后不再进入下一关")
+    args = parser.parse_args()
+    try:
+        result = run(args.level, auto_next=not args.no_next)
+    except (ValueError, RuntimeError, OSError) as exc:
+        logger.error("运行失败：%s", exc)
+        raise SystemExit(1) from exc
+    raise SystemExit(0 if result is not None else 1)
